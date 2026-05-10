@@ -2549,6 +2549,18 @@ class HermesCLI:
         self.resume_display = CLI_CONFIG["display"].get("resume_display", "full")
         # bell_on_complete: play terminal bell (\a) when agent finishes a response
         self.bell_on_complete = CLI_CONFIG["display"].get("bell_on_complete", False)
+        # tab_title_spinner: animate the terminal/window tab title while the
+        # agent is busy. Off by default; useful for SSH sessions in Windows
+        # Terminal where the visible tab can show progress while you multitask.
+        self.tab_title_spinner = bool(CLI_CONFIG["display"].get("tab_title_spinner", False))
+        try:
+            _tab_interval = float(CLI_CONFIG["display"].get("tab_title_spinner_interval", 0.25))
+        except (TypeError, ValueError):
+            _tab_interval = 0.25
+        self._tab_title_spinner_interval = min(2.0, max(0.05, _tab_interval))
+        self._tab_title_label = self._default_tab_title_label()
+        self._tab_title_spinner_thread = None
+        self._tab_title_spinner_stop = None
         # show_reasoning: display model thinking/reasoning before the response
         self.show_reasoning = CLI_CONFIG["display"].get("show_reasoning", False)
         _configure_output_history(
@@ -3269,6 +3281,138 @@ class HermesCLI:
                 elapsed_str = f"{elapsed:5.1f}s"
             return f"  {txt}  ({elapsed_str})"
         return f"  {txt}"
+
+    def _terminal_title_prompt_output(self):
+        """Return prompt_toolkit's raw terminal output object when available."""
+        app = getattr(self, "_app", None)
+        output = getattr(app, "output", None) if app else None
+        if output and (hasattr(output, "write_raw") or hasattr(output, "write")):
+            return output
+        renderer = getattr(app, "renderer", None) if app else None
+        output = getattr(renderer, "output", None) if renderer else None
+        if output and (hasattr(output, "write_raw") or hasattr(output, "write")):
+            return output
+        return None
+
+    @staticmethod
+    def _stream_is_tty(stream) -> bool:
+        try:
+            return bool(stream and stream.isatty())
+        except Exception:
+            return False
+
+    def _terminal_title_stdio_stream(self):
+        """Return a real TTY stream for OSC title writes outside prompt_toolkit."""
+        stdout = getattr(sys, "stdout", None)
+        real_stdout = getattr(sys, "__stdout__", None)
+        if self._stream_is_tty(real_stdout):
+            return real_stdout
+        if self._stream_is_tty(stdout):
+            return stdout
+        return None
+
+    def _default_tab_title_label(self) -> str:
+        """Return the stable left-side label for dynamic terminal tab titles."""
+        for env_name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME", "HERMES_ACTIVE_PROFILE"):
+            value = os.getenv(env_name, "").strip()
+            if value:
+                return value
+        try:
+            home = Path(os.getenv("HERMES_HOME", "") or str(get_hermes_home())).expanduser()
+            parts = home.parts
+            if len(parts) >= 2 and parts[-2] == "profiles" and parts[-1]:
+                return parts[-1]
+        except Exception:
+            pass
+        return "Hermes"
+
+    @staticmethod
+    def _sanitize_terminal_title(title: str) -> str:
+        """Remove control/escape bytes that could corrupt OSC title payloads."""
+        text = str(title or "")
+        text = re.sub(r"[\x00-\x1f\x7f\x9b]", "", text)
+        return text.strip()[:80]
+
+    def _build_tab_title(self, frame: str) -> str:
+        """Build the current animated terminal tab title."""
+        label = self._sanitize_terminal_title(getattr(self, "_tab_title_label", "")) or "Hermes"
+        return f"{label} · {frame}"
+
+    def _write_terminal_title(self, title: str) -> None:
+        """Emit an OSC 0 terminal/window title update when supported."""
+        if not getattr(self, "tab_title_spinner", False):
+            return
+        title = self._sanitize_terminal_title(title)
+        if not title:
+            return
+        seq = f"\033]0;{title}\a"
+        try:
+            output = self._terminal_title_prompt_output()
+            if output is not None:
+                if hasattr(output, "write_raw"):
+                    output.write_raw(seq)
+                else:
+                    output.write(seq)
+                if hasattr(output, "flush"):
+                    output.flush()
+                return
+
+            stream = self._terminal_title_stdio_stream()
+            if stream is None:
+                return
+            stream.write(seq)
+            stream.flush()
+        except Exception:
+            logger.debug("failed to write terminal title", exc_info=True)
+
+    def _tab_title_spinner_supported(self) -> bool:
+        """Return True when OSC title updates should be emitted."""
+        if not getattr(self, "tab_title_spinner", False):
+            return False
+        if os.getenv("HERMES_DISABLE_TAB_TITLE_SPINNER", "").strip().lower() in {"1", "true", "yes", "on"}:
+            return False
+        if self._terminal_title_prompt_output() is not None:
+            return True
+        return self._terminal_title_stdio_stream() is not None
+
+    def _run_tab_title_spinner(self, stop_event: threading.Event) -> None:
+        """Worker thread that animates the terminal tab title while Hermes runs."""
+        idx = 0
+        frames = _COMMAND_SPINNER_FRAMES
+        while not stop_event.is_set() and getattr(self, "_agent_running", True):
+            self._write_terminal_title(self._build_tab_title(frames[idx % len(frames)]))
+            idx += 1
+            stop_event.wait(getattr(self, "_tab_title_spinner_interval", 0.25))
+
+    def _start_tab_title_spinner(self) -> None:
+        """Start animating the terminal tab title for an active interactive turn."""
+        if not self._tab_title_spinner_supported():
+            return
+        thread = getattr(self, "_tab_title_spinner_thread", None)
+        if thread and thread.is_alive():
+            return
+        stop_event = threading.Event()
+        self._tab_title_spinner_stop = stop_event
+        thread = threading.Thread(
+            target=self._run_tab_title_spinner,
+            args=(stop_event,),
+            name="hermes-tab-title-spinner",
+            daemon=True,
+        )
+        self._tab_title_spinner_thread = thread
+        thread.start()
+
+    def _stop_tab_title_spinner(self) -> None:
+        """Stop animating and leave a compact completed marker in the tab title."""
+        stop_event = getattr(self, "_tab_title_spinner_stop", None)
+        if stop_event is not None:
+            stop_event.set()
+        thread = getattr(self, "_tab_title_spinner_thread", None)
+        if thread and thread.is_alive():
+            thread.join(timeout=max(0.2, getattr(self, "_tab_title_spinner_interval", 0.25) * 2))
+        self._tab_title_spinner_thread = None
+        self._tab_title_spinner_stop = None
+        self._write_terminal_title(self._build_tab_title("✓"))
 
     def _voice_record_key_label(self) -> str:
         """Return the configured voice push-to-talk key formatted for UI.
@@ -13549,12 +13693,14 @@ class HermesCLI:
 
                     # Regular chat - run agent
                     self._agent_running = True
+                    self._start_tab_title_spinner()
                     app.invalidate()  # Refresh status line
 
                     try:
                         self.chat(user_input, images=submit_images or None)
                     finally:
                         self._agent_running = False
+                        self._stop_tab_title_spinner()
                         self._spinner_text = ""
                         self._tool_start_time = 0.0
                         self._pending_tool_info.clear()

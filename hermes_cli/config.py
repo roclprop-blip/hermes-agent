@@ -952,6 +952,10 @@ DEFAULT_CONFIG = {
         # users aren't surprised.  HERMES_TUI_RESUME=<id> always wins.
         "tui_auto_resume_recent": False,
         "bell_on_complete": False,
+        # CLI only: animate the terminal/window tab title while Hermes is
+        # thinking, replying, or running tools. Uses OSC 0 escape sequences
+        # supported by Windows Terminal and most xterm-compatible terminals.
+        "tab_title_spinner": False,
         "show_reasoning": False,
         "streaming": False,
         "timestamps": False,      # Show [HH:MM] on user and assistant labels
