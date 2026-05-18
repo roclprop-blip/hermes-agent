@@ -76,6 +76,40 @@ def test_nullable_type_array_collapsed_to_single_string():
     assert prop.get("nullable") is True
 
 
+def test_nonstandard_date_type_is_coerced_to_string():
+    tools = [_tool("mcp_screener", {
+        "type": "object",
+        "properties": {
+            "min_fiscal_date_ending": {"type": "date", "description": "min fiscal date ending"},
+            "max_inserted_at": {"type": ["date", "null"]},
+        },
+    })]
+    out = sanitize_tool_schemas(tools)
+    props = out[0]["function"]["parameters"]["properties"]
+    assert props["min_fiscal_date_ending"] == {
+        "type": "string",
+        "description": "min fiscal date ending",
+    }
+    assert props["max_inserted_at"]["type"] == "string"
+    assert props["max_inserted_at"].get("nullable") is True
+
+
+def test_nonstandard_numeric_and_object_type_aliases_are_coerced():
+    tools = [_tool("mcp_aliases", {
+        "type": "object",
+        "properties": {
+            "amount": {"type": "float"},
+            "payload": {"type": "dict"},
+            "mystery": {"type": "custom_scalar"},
+        },
+    })]
+    out = sanitize_tool_schemas(tools)
+    props = out[0]["function"]["parameters"]["properties"]
+    assert props["amount"]["type"] == "number"
+    assert props["payload"] == {"type": "object", "properties": {}}
+    assert props["mystery"]["type"] == "string"
+
+
 def test_anyof_nested_objects_sanitized():
     tools = [_tool("t", {
         "type": "object",

@@ -36,6 +36,49 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+_JSON_SCHEMA_PRIMITIVE_TYPES = {
+    "array",
+    "boolean",
+    "integer",
+    "null",
+    "number",
+    "object",
+    "string",
+}
+
+# MCP servers sometimes leak database/OpenAPI/Pydantic scalar names into the
+# JSON-Schema ``type`` field. OpenAI-compatible providers validate ``type``
+# against the JSON Schema primitive set and reject the entire request when they
+# see values like ``date``. Coerce common non-standard aliases to the closest
+# valid primitive; unknown aliases fall back to string because that is the least
+# surprising representation for user-supplied tool arguments.
+_NONSTANDARD_TYPE_ALIASES = {
+    "bool": "boolean",
+    "date": "string",
+    "date-time": "string",
+    "datetime": "string",
+    "decimal": "number",
+    "dict": "object",
+    "double": "number",
+    "email": "string",
+    "float": "number",
+    "int": "integer",
+    "list": "array",
+    "long": "integer",
+    "map": "object",
+    "time": "string",
+    "uri": "string",
+    "url": "string",
+    "uuid": "string",
+}
+
+
+def _normalize_type_string(value: str) -> str:
+    """Return a provider-valid JSON Schema primitive for a scalar type name."""
+    if value in _JSON_SCHEMA_PRIMITIVE_TYPES:
+        return value
+    return _NONSTANDARD_TYPE_ALIASES.get(value, "string")
+
 
 def sanitize_tool_schemas(tools: list[dict]) -> list[dict]:
     """Return a copy of ``tools`` with each tool's parameter schema sanitized.
@@ -230,20 +273,44 @@ def _sanitize_node(node: Any, path: str) -> Any:
 
     out: dict = {}
     for key, value in node.items():
-        # type: [X, "null"] → type: X (the backend's tool-call parser only
-        # accepts singular string types; nullable is lost but the call still
-        # succeeds, and the model can still pass null on its own.)
+        # Normalize MCP/OpenAPI aliases such as ``type: date`` to valid JSON
+        # Schema primitives before provider-side validation sees them.
+        if key == "type" and isinstance(value, str):
+            normalized_type = _normalize_type_string(value)
+            if normalized_type != value:
+                logger.debug(
+                    "schema_sanitizer[%s]: replacing unsupported type %r "
+                    "with %r",
+                    path, value, normalized_type,
+                )
+            out[key] = normalized_type
+            continue
+
         if key == "type" and isinstance(value, list):
             non_null = [t for t in value if t != "null"]
             if len(non_null) == 1 and isinstance(non_null[0], str):
-                out["type"] = non_null[0]
+                normalized_type = _normalize_type_string(non_null[0])
+                out["type"] = normalized_type
+                if normalized_type != non_null[0]:
+                    logger.debug(
+                        "schema_sanitizer[%s]: replacing unsupported type %r "
+                        "with %r",
+                        path, non_null[0], normalized_type,
+                    )
                 if "null" in value:
                     out.setdefault("nullable", True)
                 continue
             # Fallback: pick the first string type, drop the rest.
             first_str = next((t for t in value if isinstance(t, str) and t != "null"), None)
             if first_str:
-                out["type"] = first_str
+                normalized_type = _normalize_type_string(first_str)
+                out["type"] = normalized_type
+                if normalized_type != first_str:
+                    logger.debug(
+                        "schema_sanitizer[%s]: replacing unsupported type %r "
+                        "with %r",
+                        path, first_str, normalized_type,
+                    )
                 continue
             # All-null or empty list → treat as object.
             out["type"] = "object"
