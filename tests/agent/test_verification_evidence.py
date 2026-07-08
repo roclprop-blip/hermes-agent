@@ -26,6 +26,10 @@ def _python_project(root: Path) -> None:
     (root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
 
 
+def _cmake_project(root: Path) -> None:
+    (root / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.20)\n")
+
+
 def test_classifies_targeted_project_verify_command(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
     _node_project(tmp_path)
@@ -62,6 +66,33 @@ def test_classifies_python_module_pytest_as_detected_pytest(tmp_path, monkeypatc
     assert evidence.kind == "test"
     assert evidence.scope == "targeted"
     assert evidence.status == "failed"
+
+
+def test_classifies_cmake_and_ctest_commands(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    _cmake_project(tmp_path)
+
+    build = classify_verification_command(
+        "cmake --build build --target app_controller_tests -j2",
+        cwd=tmp_path,
+        session_id="s1",
+        exit_code=0,
+    )
+    test = classify_verification_command(
+        "ctest --test-dir build -R '^app_controller_tests$' --output-on-failure",
+        cwd=tmp_path,
+        session_id="s1",
+        exit_code=0,
+    )
+
+    assert build is not None
+    assert build.canonical_command == "cmake --build build"
+    assert build.kind == "build"
+    assert build.scope == "targeted"
+    assert test is not None
+    assert test.canonical_command == "ctest"
+    assert test.kind == "test"
+    assert test.scope == "targeted"
 
 
 def test_records_passed_then_marks_stale_after_edit(tmp_path, monkeypatch):

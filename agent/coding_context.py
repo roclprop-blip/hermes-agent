@@ -768,6 +768,8 @@ def detect_project_facts(root: Path) -> ProjectFacts:
         verify.extend(f"{js_pm} run {name}" for name in _VERIFY_TARGETS if name in scripts)
     if (root / "pytest.ini").is_file() or "[tool.pytest" in _read_small(root / "pyproject.toml"):
         verify.append("pytest")
+    if (root / "CMakeLists.txt").is_file():
+        verify.extend(["cmake --build build", "ctest"])
     makefile = _read_small(root / "Makefile")
     if makefile:
         verify.extend(

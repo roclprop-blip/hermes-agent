@@ -183,6 +183,14 @@ class TestProjectFacts:
         assert "make test" in block
         assert "make deploy" not in block
 
+    def test_cmake_lists_surfaces_cmake_and_ctest_verify_commands(self, tmp_path):
+        (tmp_path / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.20)\n")
+        facts = cc.detect_project_facts(tmp_path)
+
+        assert facts.manifests == ["CMakeLists.txt"]
+        assert "cmake --build build" in facts.verify_commands
+        assert "ctest" in facts.verify_commands
+
     def test_context_files_listed(self, tmp_path):
         _git_init(tmp_path)
         (tmp_path / "AGENTS.md").write_text("# rules")

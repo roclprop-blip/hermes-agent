@@ -239,6 +239,11 @@ def _looks_like_target(arg: str) -> bool:
 
 
 def _scope_for_args(args: list[str]) -> str:
+    for idx, arg in enumerate(args):
+        if arg in {"--target", "-R", "--tests-regex"} and idx + 1 < len(args):
+            value = args[idx + 1].strip()
+            if value and value not in {"all", "install"}:
+                return "targeted"
     return "targeted" if any(_looks_like_target(arg) for arg in args) else "full"
 
 
