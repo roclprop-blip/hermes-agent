@@ -643,6 +643,39 @@ class TestLifecycleGuardModule:
         with pytest.raises(GatewayLifecycleBlocked):
             check_gateway_lifecycle("daily", "restart.sh")
 
+    def test_absolute_python_interpreter_scans_script_not_binary(self, tmp_path):
+        """An absolute Python path is an interpreter, not a text script.
+
+        Scanning its ELF bytes can randomly match a lifecycle pattern and block
+        an otherwise harmless research script.
+        """
+        from cron.lifecycle_guard import (
+            contains_gateway_lifecycle_command_or_referenced_script,
+        )
+
+        interpreter = tmp_path / "python3"
+        interpreter.write_bytes(b"\x7fELF\x00hermes gateway restart\x00")
+        script = tmp_path / "verify.py"
+        script.write_text("print('offline verification passed')\n")
+
+        assert not contains_gateway_lifecycle_command_or_referenced_script(
+            f"{interpreter} {script}", cwd=str(tmp_path)
+        )
+
+    def test_absolute_python_interpreter_still_blocks_unsafe_script(self, tmp_path):
+        from cron.lifecycle_guard import (
+            contains_gateway_lifecycle_command_or_referenced_script,
+        )
+
+        interpreter = tmp_path / "python3"
+        interpreter.write_bytes(b"\x7fELF\x00")
+        script = tmp_path / "restart.py"
+        script.write_text("import os\nos.system('hermes gateway restart')\n")
+
+        assert contains_gateway_lifecycle_command_or_referenced_script(
+            f"{interpreter} {script}", cwd=str(tmp_path)
+        )
+
 
 # ---------------------------------------------------------------------------
 # Defense 2 (chokepoint): cron.jobs.create_job blocks the AGENT model-tool path

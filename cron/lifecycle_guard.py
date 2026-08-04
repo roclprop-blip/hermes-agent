@@ -102,6 +102,14 @@ def contains_gateway_lifecycle_command(text: str) -> bool:
 
 _SHELL_EXECUTABLES = frozenset({"sh", "bash", "dash", "ksh", "zsh"})
 _SHELL_OPTIONS_WITH_VALUES = frozenset({"-O", "+O", "-o", "+o"})
+_PYTHON_EXECUTABLE_PATTERN = re.compile(
+    r"(?i)^(?:python|pythonw)(?:\d+(?:\.\d+)*)?(?:\.exe)?$"
+)
+_PYTHON_OPTIONS_WITH_VALUES = frozenset({
+    "-W",
+    "-X",
+    "--check-hash-based-pycs",
+})
 _MAX_REFERENCED_SCRIPT_BYTES = 1024 * 1024
 _MAX_REFERENCED_SCRIPT_DEPTH = 8
 _CONTROL_CHARS = frozenset(";&|()")
@@ -216,6 +224,39 @@ def _iter_referenced_shell_scripts(
                 "-c",
                 "--command",
             }:
+                yield _resolve_terminal_script_path(arguments[arg_index], cwd)
+            continue
+
+        # Python is an interpreter, not the referenced script. Scanning an
+        # absolute interpreter path (for example /usr/bin/python3) as text
+        # decodes its ELF/PE bytes and can randomly match a lifecycle command.
+        # Instead, skip interpreter options and scan the first script argument.
+        # ``-c`` and ``-m`` do not name a script file; their command/module text
+        # is already covered by the direct command scan where applicable.
+        if _PYTHON_EXECUTABLE_PATTERN.fullmatch(executable_name):
+            arguments = segment[index + 1 :]
+            arg_index = 0
+            while arg_index < len(arguments):
+                argument = arguments[arg_index]
+                if argument == "--":
+                    arg_index += 1
+                    break
+                if argument in {"-c", "-m"}:
+                    arg_index = len(arguments)
+                    break
+                if argument in _PYTHON_OPTIONS_WITH_VALUES:
+                    arg_index += 2
+                    continue
+                if argument.startswith(("-W", "-X")) or argument.startswith(
+                    "--check-hash-based-pycs="
+                ):
+                    arg_index += 1
+                    continue
+                if argument.startswith("-"):
+                    arg_index += 1
+                    continue
+                break
+            if arg_index < len(arguments):
                 yield _resolve_terminal_script_path(arguments[arg_index], cwd)
             continue
 
