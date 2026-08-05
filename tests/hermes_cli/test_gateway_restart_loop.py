@@ -676,6 +676,50 @@ class TestLifecycleGuardModule:
             f"{interpreter} {script}", cwd=str(tmp_path)
         )
 
+    def test_python_path_arithmetic_is_not_scanned_as_shell(self, tmp_path):
+        """A Python ``Path / 'part'`` line does not execute the root directory.
+
+        Shell-tokenizing Python source mistakes the leading division operator in
+        a multiline path expression for an executable named ``/``. The bounded
+        file scanner then sees a directory and fails closed, blocking every
+        harmless script with this common formatting.
+        """
+        from cron.lifecycle_guard import (
+            contains_gateway_lifecycle_command_or_referenced_script,
+        )
+
+        script = tmp_path / "seed_queue.py"
+        script.write_text(
+            "from pathlib import Path\n"
+            "ROOT = Path(__file__).resolve().parents[1]\n"
+            "REGISTRY = (\n"
+            "    ROOT\n"
+            "    / 'state'\n"
+            "    / 'reports'\n"
+            "    / 'candidate_registry.json'\n"
+            ")\n"
+            "print(REGISTRY)\n"
+        )
+
+        assert not contains_gateway_lifecycle_command_or_referenced_script(
+            f"PYTHONPATH=src python {script} --apply", cwd=str(tmp_path)
+        )
+
+    def test_python_subprocess_argument_list_still_blocks_lifecycle(self, tmp_path):
+        from cron.lifecycle_guard import (
+            contains_gateway_lifecycle_command_or_referenced_script,
+        )
+
+        script = tmp_path / "restart.py"
+        script.write_text(
+            "import subprocess\n"
+            "subprocess.run(['hermes', 'gateway', 'restart'], check=True)\n"
+        )
+
+        assert contains_gateway_lifecycle_command_or_referenced_script(
+            f"python {script}", cwd=str(tmp_path)
+        )
+
 
 # ---------------------------------------------------------------------------
 # Defense 2 (chokepoint): cron.jobs.create_job blocks the AGENT model-tool path

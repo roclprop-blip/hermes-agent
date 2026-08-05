@@ -35,6 +35,7 @@ informative rejection instead of scheduling a job that will only fail
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import shlex
@@ -185,12 +186,12 @@ def _resolve_terminal_script_path(candidate: str, cwd: Optional[str]) -> Path:
     return path
 
 
-def _iter_referenced_shell_scripts(
+def _iter_referenced_scripts(
     command: str,
     *,
     cwd: Optional[str] = None,
-) -> Iterator[Path]:
-    """Yield scripts executed directly or through a POSIX shell."""
+) -> Iterator[tuple[Path, bool]]:
+    """Yield ``(path, is_python)`` for directly referenced scripts."""
     for segment in _iter_command_segments(command):
         index = _command_token_index(segment)
         if index is None:
@@ -200,7 +201,7 @@ def _iter_referenced_shell_scripts(
 
         if executable_name in {".", "source"}:
             if len(segment) > index + 1:
-                yield _resolve_terminal_script_path(segment[index + 1], cwd)
+                yield _resolve_terminal_script_path(segment[index + 1], cwd), False
             continue
 
         if executable_name in _SHELL_EXECUTABLES:
@@ -224,7 +225,7 @@ def _iter_referenced_shell_scripts(
                 "-c",
                 "--command",
             }:
-                yield _resolve_terminal_script_path(arguments[arg_index], cwd)
+                yield _resolve_terminal_script_path(arguments[arg_index], cwd), False
             continue
 
         # Python is an interpreter, not the referenced script. Scanning an
@@ -257,11 +258,13 @@ def _iter_referenced_shell_scripts(
                     continue
                 break
             if arg_index < len(arguments):
-                yield _resolve_terminal_script_path(arguments[arg_index], cwd)
+                yield _resolve_terminal_script_path(arguments[arg_index], cwd), True
             continue
 
         if "/" in executable or executable.endswith((".sh", ".bash", ".zsh")):
-            yield _resolve_terminal_script_path(executable, cwd)
+            yield _resolve_terminal_script_path(executable, cwd), executable.endswith(
+                ".py"
+            )
 
 
 def _iter_shell_command_payloads(command: str) -> Iterator[str]:
@@ -311,6 +314,45 @@ def _read_referenced_script(path: Path) -> tuple[Optional[str], bool]:
     return data.decode("utf-8", errors="replace"), False
 
 
+def _iter_python_literal_commands(script_text: str) -> Iterator[str]:
+    """Yield string literals and literal argv sequences from Python source."""
+    try:
+        tree = ast.parse(script_text)
+    except SyntaxError:
+        # An invoked Python script should parse. Fail closed rather than trying
+        # to reinterpret malformed Python as shell source.
+        yield "hermes gateway restart"
+        return
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            yield node.value
+            continue
+        if isinstance(node, (ast.List, ast.Tuple)):
+            values: list[str] = []
+            for element in node.elts:
+                if not (
+                    isinstance(element, ast.Constant)
+                    and isinstance(element.value, str)
+                ):
+                    break
+                values.append(element.value)
+            else:
+                if values:
+                    yield " ".join(values)
+
+
+def _contains_unsafe_python_action(script_text: str) -> bool:
+    """Scan Python syntax without shell-tokenizing Python path expressions."""
+    if contains_gateway_lifecycle_command(script_text):
+        return True
+    return any(
+        contains_gateway_lifecycle_command(command)
+        or contains_launchctl_submit_command(command)
+        for command in _iter_python_literal_commands(script_text)
+    )
+
+
 def _contains_unsafe_gateway_action(
     command: str,
     *,
@@ -336,7 +378,7 @@ def _contains_unsafe_gateway_action(
         ):
             return True
 
-    for script_path in _iter_referenced_shell_scripts(command, cwd=cwd):
+    for script_path, is_python in _iter_referenced_scripts(command, cwd=cwd):
         try:
             resolved = script_path.resolve(strict=False)
         except OSError:
@@ -351,6 +393,10 @@ def _contains_unsafe_gateway_action(
             # Local path missing; try the remote backend if one is available.
             script_text = read_remote_script(str(script_path))
         if not script_text:
+            continue
+        if is_python:
+            if _contains_unsafe_python_action(script_text):
+                return True
             continue
         # Relative references inside a script resolve against that script's
         # directory, not the original command's cwd.
